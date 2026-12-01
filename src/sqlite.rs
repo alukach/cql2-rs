@@ -16,17 +16,20 @@
 //! | `LIKE` | `GLOB`, because SQLite's `LIKE` ignores case and CQL2's does not |
 //! | `IN (...)` | `IN (?, ?, ...)` |
 //! | `A_CONTAINS`, `A_CONTAINEDBY`, `A_OVERLAPS`, `A_EQUALS` | JSON1 `json_each` over JSON-array text |
-//! | `CASEI` | `lower()` |
-//! | `%` | `a - b * CAST(a / b AS INTEGER)`, because SQLite's `%` is integer-only |
+//! | `CASEI` | `lower()`, which folds ASCII letters only |
+//! | `/` | `CAST(a AS REAL) / b`, because CQL2 numbers are doubles and SQLite divides integers as integers |
+//! | `%` | `a - b * CAST(CAST(a AS REAL) / b AS INTEGER)`, because SQLite's `%` is integer-only |
 //!
-//! Spatial functions, `ACCENTI` and `^` have no portable SQLite equivalent and return [`Error::Sqlite`].
+//! Spatial functions, `ACCENTI`, `^` and every function not in this table, such as `div`, return [`Error::Sqlite`].
 //!
 //! # Timestamps
 //!
 //! SQLite has no timestamp type, so the dialect assumes a column holds RFC 3339 text in UTC, such
 //! as `2020-01-01T00:00:00Z`, and compares it as text. That is correct when every stored value has
-//! the same form, and it lets an index serve the comparison. A literal is cut to whole seconds, so
-//! a column that stores fractions can compare wrongly. An open interval end (`..`)
+//! the same form, and it lets an index serve the comparison. A literal with a fraction of a second is
+//! rounded to the whole second that keeps `<`, `<=`, `>`, `>=` and `BETWEEN` true for a column of
+//! whole seconds. An equality with a fraction is an error. A column that stores fractions can
+//! compare wrongly. An open interval end (`..`)
 //! becomes `0000-01-01T00:00:00Z` or `9999-12-31T23:59:59Z`.
 //!
 //! A column marked [`SqliteColumn::timestamp`] also makes a string it is compared with read as a
@@ -36,10 +39,6 @@
 //! `YYYY-MM-DD`. Comparing it with a `TIMESTAMP` literal gives wrong answers, because no
 //! timestamp text equals or sorts with a date text.
 //!
-//! # Integer division
-//!
-//! `/` is SQLite's: two integers divide as integers, and division by zero is `NULL`, not an
-//! infinity.
 
 use crate::{sql::func, Error, Expr, ToSqlAst};
 use sqlparser::ast::{
@@ -268,8 +267,8 @@ impl Rewriter<'_> {
                 SqlExpr::Between {
                     expr: Box::new(self.expr(*expr)?),
                     negated,
-                    low: Box::new(self.operand(*low, timestamp)?),
-                    high: Box::new(self.operand(*high, timestamp)?),
+                    low: Box::new(self.operand(*low, timestamp, Round::Up)?),
+                    high: Box::new(self.operand(*high, timestamp, Round::Down)?),
                 }
             }
             // `a IN (...)` is `a = ANY (ARRAY[...])` in the PostgreSQL AST.
@@ -287,7 +286,7 @@ impl Rewriter<'_> {
                 let list = array
                     .elem
                     .into_iter()
-                    .map(|item| self.operand(item, timestamp))
+                    .map(|item| self.operand(item, timestamp, Round::Exact))
                     .collect::<Result<Vec<_>, _>>()?;
                 SqlExpr::In {
                     expr: Box::new(left),
@@ -345,29 +344,39 @@ impl Rewriter<'_> {
             | BinaryOperator::Gt
             | BinaryOperator::GtEq => {
                 let timestamp = self.is_timestamp(&left)? || self.is_timestamp(&right)?;
+                // A literal with a fraction is rounded to the whole second that keeps the
+                // comparison true for every stored whole second. Which way depends on the
+                // operator, and on which side of it the literal is.
+                let (round_left, round_right) = (round_for(&op, false), round_for(&op, true));
                 Ok(SqlExpr::BinaryOp {
-                    left: Box::new(self.operand(left, timestamp)?),
+                    left: Box::new(self.operand(left, timestamp, round_left)?),
                     op,
-                    right: Box::new(self.operand(right, timestamp)?),
+                    right: Box::new(self.operand(right, timestamp, round_right)?),
                 })
             }
             BinaryOperator::And
             | BinaryOperator::Or
             | BinaryOperator::Plus
             | BinaryOperator::Minus
-            | BinaryOperator::Multiply
-            | BinaryOperator::Divide => Ok(SqlExpr::BinaryOp {
+            | BinaryOperator::Multiply => Ok(SqlExpr::BinaryOp {
                 left: Box::new(self.expr(left)?),
                 op,
                 right: Box::new(self.expr(right)?),
             }),
+            // CQL2 numbers are all doubles, and SQLite divides two integers as integers.
+            BinaryOperator::Divide => {
+                let (a, b) = (self.expr(left)?, self.expr(right)?);
+                Ok(raw(format!("(CAST({a} AS REAL) / {b})")))
+            }
             // SQLite's `%` turns its operands into integers, and `mod()` is in only some builds.
             // `a - b * CAST(a / b AS INTEGER)` is the remainder that keeps a fraction and the sign
             // of `a`. Both operands print twice, so both are bound twice.
             BinaryOperator::Modulo => {
                 let (a, b) = (self.expr(left.clone())?, self.expr(right.clone())?);
                 let (a2, b2) = (self.expr(left)?, self.expr(right)?);
-                Ok(raw(format!("({a} - {b} * CAST({a2} / {b2} AS INTEGER))")))
+                Ok(raw(format!(
+                    "({a} - {b} * CAST(CAST({a2} AS REAL) / {b2} AS INTEGER))"
+                )))
             }
             other => Err(unsupported(format!("the operator {other}"))),
         }
@@ -382,11 +391,14 @@ impl Rewriter<'_> {
     }
 
     /// An operand of a comparison. A string or a date compared with a timestamp column is a time.
-    fn operand(&mut self, operand: SqlExpr, timestamp: bool) -> Result<SqlExpr, Error> {
-        if timestamp {
-            if let Some(text) = time_literal(&operand) {
-                return Ok(self.bind(SqliteValue::Text(timestamp_text(&text)?)));
-            }
+    fn operand(
+        &mut self,
+        operand: SqlExpr,
+        timestamp: bool,
+        round: Round,
+    ) -> Result<SqlExpr, Error> {
+        if let Some(text) = time_literal(&operand, timestamp) {
+            return Ok(self.bind(SqliteValue::Text(timestamp_text(&text, round)?)));
         }
         self.expr(operand)
     }
@@ -394,18 +406,17 @@ impl Rewriter<'_> {
     /// `LIKE` as `GLOB`. The pattern has to be a literal: it is translated, not bound as it is.
     fn like(&mut self, negated: bool, expr: SqlExpr, pattern: SqlExpr) -> Result<SqlExpr, Error> {
         // `like(casei(a), casei('Pat'))` renders as `lower(a) LIKE lower('Pat')`.
-        let (text, fold) = match pattern {
+        let text = match pattern {
             SqlExpr::Value(value) => match value.value {
-                Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
-                    (text, false)
-                }
+                Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => text,
                 _ => return Err(unsupported("LIKE with a pattern that is not a string")),
             },
             SqlExpr::Function(function) if function.name.to_string() == "lower" => {
                 match function_args(&function)?.as_slice() {
                     [SqlExpr::Value(value)] => match &value.value {
                         Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
-                            (text.to_lowercase(), true)
+                            // SQLite's `lower()` folds ASCII only, so the pattern does too.
+                            text.to_ascii_lowercase()
                         }
                         _ => return Err(unsupported("LIKE with a pattern that is not a string")),
                     },
@@ -414,7 +425,6 @@ impl Rewriter<'_> {
             }
             _ => return Err(unsupported("LIKE with a pattern that is not a literal")),
         };
-        let _ = fold;
         let left = self.expr(expr)?;
         let pattern = self.bind(SqliteValue::Text(like_to_glob(&text)));
         Ok(SqlExpr::BinaryOp {
@@ -453,7 +463,9 @@ impl Rewriter<'_> {
             return Err(unsupported("a cast of anything but a string"));
         };
         match data_type {
-            DataType::Timestamp(..) => Ok(self.bind(SqliteValue::Text(timestamp_text(&text)?))),
+            DataType::Timestamp(..) => {
+                Ok(self.bind(SqliteValue::Text(timestamp_text(&text, Round::Down)?)))
+            }
             DataType::Date => Ok(self.bind(SqliteValue::Text(text))),
             // How `ToSqlAst` writes an infinity or a NaN, which SQLite has no spelling for.
             DataType::Double(_) => Err(Error::NonFiniteNumber(match text.as_str() {
@@ -477,19 +489,17 @@ impl Rewriter<'_> {
         right: SqlExpr,
     ) -> Result<SqlExpr, Error> {
         // `a_contains(l, r)` is "every element of r is in l", so r prints first.
-        let (first, second, exists, negate_inner) = match op {
-            BinaryOperator::AtArrow => (right, left, false, true),
-            BinaryOperator::ArrowAt => (left, right, false, true),
-            _ => (left, right, true, false),
+        let (first, second, exists) = match op {
+            BinaryOperator::AtArrow => (right, left, false),
+            BinaryOperator::ArrowAt => (left, right, false),
+            _ => (left, right, true),
         };
         let first = self.json_array(first)?;
         let second = self.json_array(second)?;
-        let (outer, inner) = (
-            if exists { "EXISTS" } else { "NOT EXISTS" },
-            if negate_inner { "NOT IN" } else { "IN" },
-        );
+        // `IS`, not `=`: a JSON null in an array must not turn the test into NULL.
+        let not = if exists { "" } else { "NOT " };
         Ok(raw(format!(
-            "{outer} (SELECT 1 FROM json_each({first}) WHERE value {inner} (SELECT value FROM json_each({second})))"
+            "{not}EXISTS (SELECT 1 FROM json_each({first}) AS x WHERE {not}EXISTS (SELECT 1 FROM json_each({second}) AS y WHERE y.value IS x.value))"
         )))
     }
 
@@ -511,8 +521,9 @@ impl Rewriter<'_> {
     }
 }
 
-/// The text of a string literal, or of a literal cast to a date.
-fn time_literal(expr: &SqlExpr) -> Option<String> {
+/// The text of a timestamp literal: a cast to a timestamp, or, when compared with a timestamp
+/// column (`timestamp`), a string or a cast to a date.
+fn time_literal(expr: &SqlExpr, timestamp: bool) -> Option<String> {
     let literal = |expr: &SqlExpr| match expr {
         SqlExpr::Value(value) => match &value.value {
             Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
@@ -525,10 +536,44 @@ fn time_literal(expr: &SqlExpr) -> Option<String> {
     match expr {
         SqlExpr::Cast {
             expr,
-            data_type: DataType::Date,
+            data_type: DataType::Timestamp(..),
             ..
         } => literal(expr),
-        other => literal(other),
+        SqlExpr::Cast {
+            expr,
+            data_type: DataType::Date,
+            ..
+        } if timestamp => literal(expr),
+        other if timestamp => literal(other),
+        _ => None,
+    }
+}
+
+/// How a timestamp with a fraction of a second becomes whole seconds.
+#[derive(Clone, Copy)]
+enum Round {
+    /// To the second before. For `<=` and `>` against a column of whole seconds.
+    Down,
+    /// To the second after. For `<` and `>=`.
+    Up,
+    /// A fraction is an error, because no whole second equals it.
+    Exact,
+}
+
+/// The rounding that keeps `column <op> literal` true for each stored whole second.
+fn round_for(op: &BinaryOperator, literal_on_right: bool) -> Round {
+    // `literal < column` reads as `column > literal`.
+    let op = match (op, literal_on_right) {
+        (BinaryOperator::Lt, false) => &BinaryOperator::Gt,
+        (BinaryOperator::LtEq, false) => &BinaryOperator::GtEq,
+        (BinaryOperator::Gt, false) => &BinaryOperator::Lt,
+        (BinaryOperator::GtEq, false) => &BinaryOperator::LtEq,
+        (op, _) => op,
+    };
+    match op {
+        BinaryOperator::Lt | BinaryOperator::GtEq => Round::Up,
+        BinaryOperator::LtEq | BinaryOperator::Gt => Round::Down,
+        _ => Round::Exact,
     }
 }
 
@@ -547,29 +592,42 @@ fn function_args(function: &sqlparser::ast::Function) -> Result<Vec<SqlExpr>, Er
 
 /// A timestamp as UTC text, `YYYY-MM-DDTHH:MM:SSZ`.
 ///
-/// A date is its first instant, and a date and time without an offset is read as UTC.
-fn timestamp_text(text: &str) -> Result<String, Error> {
-    use jiff::{civil, tz::TimeZone, Timestamp};
+/// A date is its first instant, and a date and time without an offset is read as UTC. `round` says
+/// what to do with a fraction of a second.
+fn timestamp_text(text: &str, round: Round) -> Result<String, Error> {
+    use jiff::{civil, tz::TimeZone, SignedDuration, Timestamp};
     let text = text.trim();
     match text {
         "infinity" | ".." => return Ok("9999-12-31T23:59:59Z".to_string()),
         "-infinity" => return Ok("0000-01-01T00:00:00Z".to_string()),
         _ => {}
     }
-    // Whole seconds: a fraction would make `…:06.5Z` sort after `…:06Z` and never equal it.
-    let whole = |timestamp: Timestamp| timestamp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
-    if let Ok(timestamp) = text.parse::<Timestamp>() {
-        return Ok(whole(timestamp));
-    }
-    let datetime = if text.contains('T') {
-        text.parse::<civil::DateTime>()?
+    let timestamp = if let Ok(timestamp) = text.parse::<Timestamp>() {
+        timestamp
     } else {
-        text.parse::<civil::Date>()?.at(0, 0, 0, 0)
+        // jiff's `Date` parser accepts a date and time and drops the time, so a bare date is told
+        // apart first.
+        let datetime = if text.contains(['T', 't', ' ']) {
+            text.parse::<civil::DateTime>()?
+        } else {
+            text.parse::<civil::Date>()?.at(0, 0, 0, 0)
+        };
+        datetime.to_zoned_datetime(TimeZone::UTC)?.timestamp()
     };
-    Ok(datetime
-        .to_zoned_datetime(TimeZone::UTC)?
-        .timestamp()
-        .to_string())
+    let timestamp = if timestamp.subsec_nanosecond() == 0 {
+        timestamp
+    } else {
+        match round {
+            Round::Down => timestamp,
+            Round::Up => timestamp.checked_add(SignedDuration::from_secs(1))?,
+            Round::Exact => {
+                return Err(unsupported(format!(
+                    "`{text}` in an equality, because it has a fraction of a second"
+                )))
+            }
+        }
+    };
+    Ok(timestamp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// A CQL2 `LIKE` pattern (`%`, `_`, `\` to escape) as a `GLOB` pattern.
@@ -749,19 +807,72 @@ mod tests {
         let q = sqlite("a_overlaps(tags, ('x', 'y'))");
         assert_eq!(
             q.sql,
-            "EXISTS (SELECT 1 FROM json_each(\"tags\") WHERE value IN (SELECT value FROM json_each(json_array(?, ?))))"
+            "EXISTS (SELECT 1 FROM json_each(\"tags\") AS x WHERE EXISTS (SELECT 1 FROM json_each(json_array(?, ?)) AS y WHERE y.value IS x.value))"
         );
         assert_eq!(q.params, vec![text("x"), text("y")]);
         // `a_contains(l, r)`: r is the one iterated, so it prints, and binds, first.
         let q = sqlite("a_contains(tags, ('x', 'y'))");
         assert_eq!(
             q.sql,
-            "NOT EXISTS (SELECT 1 FROM json_each(json_array(?, ?)) WHERE value NOT IN (SELECT value FROM json_each(\"tags\")))"
+            "NOT EXISTS (SELECT 1 FROM json_each(json_array(?, ?)) AS x WHERE NOT EXISTS (SELECT 1 FROM json_each(\"tags\") AS y WHERE y.value IS x.value))"
         );
         assert_eq!(q.params, vec![text("x"), text("y")]);
         // `a_equals` is both directions, so each operand is bound twice.
         let q = sqlite("a_equals(tags, ('x'))");
         assert_eq!(q.params, vec![text("x"), text("x")]);
+    }
+
+    #[test]
+    fn division_is_in_floats() {
+        let q = sqlite("a / 2 = 3.5");
+        assert_eq!(q.sql, "(CAST(\"a\" AS REAL) / ?) = ?");
+    }
+
+    #[test]
+    fn a_fraction_of_a_second_rounds_toward_the_true_side() {
+        let columns = |p: &str| Ok(SqliteColumn::timestamp(p.to_string()));
+        let params = |filter: &str| {
+            filter
+                .parse::<Expr>()
+                .unwrap()
+                .to_sqlite_with(&columns)
+                .unwrap()
+                .params
+        };
+        let (down, up) = (
+            vec![text("2020-01-01T00:00:06Z")],
+            vec![text("2020-01-01T00:00:07Z")],
+        );
+        assert_eq!(params("ts < '2020-01-01T00:00:06.5Z'"), up);
+        assert_eq!(params("ts >= '2020-01-01T00:00:06.5Z'"), up);
+        assert_eq!(params("ts <= '2020-01-01T00:00:06.5Z'"), down);
+        assert_eq!(params("ts > '2020-01-01T00:00:06.5Z'"), down);
+        // With the literal first, the operator reads the other way.
+        assert_eq!(params("'2020-01-01T00:00:06.5Z' > ts"), up);
+        assert_eq!(params("'2020-01-01T00:00:06.5Z' <= ts"), up);
+        assert_eq!(
+            params("ts BETWEEN '2020-01-01T00:00:06.5Z' AND '2020-01-01T00:00:06.5Z'"),
+            vec![up[0].clone(), down[0].clone()]
+        );
+        // An offsetless date and time is rounded the same way.
+        assert_eq!(params("ts < '2020-01-01T00:00:06.5'"), up);
+        let expr: Expr = "ts = '2020-01-01T00:00:06.5Z'".parse().unwrap();
+        assert!(expr.to_sqlite_with(&columns).is_err());
+    }
+
+    #[test]
+    fn a_space_separated_date_and_time_keeps_its_time() {
+        let columns = |p: &str| Ok(SqliteColumn::timestamp(p.to_string()));
+        let expr: Expr = "ts < '2020-01-01 12:30:00'".parse().unwrap();
+        assert_eq!(
+            expr.to_sqlite_with(&columns).unwrap().params,
+            vec![text("2020-01-01T12:30:00Z")]
+        );
+    }
+
+    #[test]
+    fn casei_folds_the_pattern_as_sqlite_does() {
+        assert_eq!(sqlite("CASEI(a) LIKE CASEI('É%')").params, vec![text("É*")]);
     }
 
     #[test]

@@ -102,7 +102,54 @@ fn operators_sqlite_filter() {
     assert!(
         refused
             .iter()
-            .all(|q| q.contains("s_") || q.contains('^') || q.starts_with("accenti")),
+            .all(|q| q.starts_with("s_") || q.contains('^') || q.starts_with("accenti")),
         "only spatial, accent and power queries may be refused: {refused:#?}"
     );
+    // The counts are pinned, so a query cannot start to be refused or to differ unnoticed.
+    assert_eq!((run, refused.len(), differs.len()), (144, 11, 4));
+}
+
+/// Each case runs on a real SQLite and must pick exactly the rows named.
+#[test]
+fn edge_cases_pick_the_right_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE t (id INTEGER, n INTEGER, ts TEXT, tags TEXT, name TEXT);
+         INSERT INTO t VALUES
+           (1, 7, '2020-01-01T00:00:06Z', '[\"x\", null]', 'École'),
+           (2, 8, '2020-01-01T00:00:07Z', '[\"x\", \"y\"]', 'Ecole');",
+    )
+    .unwrap();
+    let columns = |name: &str| {
+        Ok(match name {
+            "ts" => SqliteColumn::timestamp("ts"),
+            other => SqliteColumn::new(other),
+        })
+    };
+    let ids = |filter: &str| -> Vec<i64> {
+        let q = filter
+            .parse::<Expr>()
+            .unwrap()
+            .to_sqlite_with(&columns)
+            .unwrap();
+        let mut statement = conn
+            .prepare(&format!("SELECT id FROM t WHERE {} ORDER BY id", q.sql))
+            .unwrap();
+        statement
+            .query_map(params_from_iter(q.params.iter().map(to_sql)), |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // 7 / 2 is 3.5, not 3.
+    assert_eq!(ids("n / 2 > 3.4"), [1, 2]);
+    // 06.5 is after the row at 06 and before the row at 07.
+    assert_eq!(ids("ts < '2020-01-01T00:00:06.5Z'"), [1]);
+    assert_eq!(ids("ts >= '2020-01-01T00:00:06.5Z'"), [2]);
+    // A JSON null in an array does not make a missing element look present.
+    assert_eq!(ids("a_contains(tags, ('y'))"), [2]);
+    assert_eq!(ids("a_containedby(tags, ('x', 'y', 'z'))"), [2]);
+    // CASEI folds ASCII only, on both sides, so an accented letter matches itself.
+    assert_eq!(ids("CASEI(name) LIKE CASEI('ec%')"), [2]);
+    assert_eq!(ids("CASEI(name) LIKE CASEI('É%')"), [1]);
 }
