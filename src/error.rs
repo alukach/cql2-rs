@@ -140,6 +140,10 @@ pub enum Error {
     #[error("{0} has no cql2-text spelling: cql2-text has no literal for an infinity or a NaN")]
     NonFiniteNumber(f64),
 
+    /// An expression the SQLite dialect cannot render, or a property its column resolver refused.
+    #[error("{0}")]
+    Sqlite(String),
+
     /// [json_dotpath::Error]
     #[error(transparent)]
     JsonDotpath(#[from] json_dotpath::Error),

@@ -37,6 +37,7 @@ mod geometry;
 mod parser;
 mod precedence;
 mod sql;
+mod sqlite;
 mod temporal;
 mod validator;
 
@@ -46,6 +47,7 @@ pub use expr::*;
 pub use geometry::{spatial_op, Geometry};
 pub use parser::parse_text;
 pub use sql::ToSqlAst;
+pub use sqlite::{SqliteColumn, SqliteColumns, SqliteQuery, SqliteValue, ToSqliteSql};
 use std::{fs, path::Path};
 pub use temporal::{temporal_op, DateRange};
 pub use validator::Validator;
@@ -76,7 +78,9 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<Expr, Error> {
 }
 
 #[cfg(test)]
-use {::duckdb as _, assert_json_diff as _, criterion as _, proptest as _, rstest as _};
+use {
+    ::duckdb as _, assert_json_diff as _, criterion as _, proptest as _, rstest as _, rusqlite as _,
+};
 
 // From https://github.com/rust-lang/cargo/issues/383#issuecomment-720873790,
 // may they be forever blessed.
