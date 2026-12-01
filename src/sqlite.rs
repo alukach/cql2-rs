@@ -25,8 +25,8 @@
 //!
 //! SQLite has no timestamp type, so the dialect assumes a column holds RFC 3339 text in UTC, such
 //! as `2020-01-01T00:00:00Z`, and compares it as text. That is correct when every stored value has
-//! the same form, and it lets an index serve the comparison. Fractional seconds in a literal are kept
-//! as written, so a column that mixes precisions can compare wrongly. An open interval end (`..`)
+//! the same form, and it lets an index serve the comparison. A literal is cut to whole seconds, so
+//! a column that stores fractions can compare wrongly. An open interval end (`..`)
 //! becomes `0000-01-01T00:00:00Z` or `9999-12-31T23:59:59Z`.
 //!
 //! A column marked [`SqliteColumn::timestamp`] also makes a string it is compared with read as a
@@ -556,8 +556,10 @@ fn timestamp_text(text: &str) -> Result<String, Error> {
         "-infinity" => return Ok("0000-01-01T00:00:00Z".to_string()),
         _ => {}
     }
+    // Whole seconds: a fraction would make `…:06.5Z` sort after `…:06Z` and never equal it.
+    let whole = |timestamp: Timestamp| timestamp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     if let Ok(timestamp) = text.parse::<Timestamp>() {
-        return Ok(timestamp.to_string());
+        return Ok(whole(timestamp));
     }
     let datetime = if text.contains('T') {
         text.parse::<civil::DateTime>()?
